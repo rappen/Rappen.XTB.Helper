@@ -12,6 +12,7 @@ using System.ComponentModel;
 using System.Data;
 using System.Drawing;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
@@ -778,9 +779,10 @@ namespace Rappen.XTB.Helpers.Controls
         /// <param name="columns">Optional column names to export (base names without |both suffix). When set, only these columns are exported and includedColumns/excludedColumns must be null.</param>
         /// <param name="includedColumns">Optional column names to force visible for export (base names without |both suffix). Cannot be used with columns parameter.</param>
         /// <param name="excludedColumns">Optional column names to force hidden for export (base names without |both suffix). Cannot be used with columns parameter.</param>
+        /// <param name="onError">Optional callback if the export fails. Return true if the error is handled, then no error dialog is shown.</param>
         /// <exception cref="InvalidOperationException">Thrown if the control is not hosted on a PluginControlBase.</exception>
         /// <exception cref="ArgumentException">Thrown if columns is set along with includedColumns or excludedColumns.</exception>
-        public void ExportToExcel(bool addLinks = false, string fetch = null, Action afterExport = null, int? columnMaxWidth = null, bool autoFitRows = false, IEnumerable<string> columns = null, IEnumerable<string> includedColumns = null, IEnumerable<string> excludedColumns = null)
+        public void ExportToExcel(bool addLinks = false, string fetch = null, Action afterExport = null, int? columnMaxWidth = null, bool autoFitRows = false, IEnumerable<string> columns = null, IEnumerable<string> includedColumns = null, IEnumerable<string> excludedColumns = null, Func<Exception, bool> onError = null)
         {
             if (columns != null && (includedColumns != null || excludedColumns != null))
             {
@@ -820,7 +822,10 @@ namespace Rappen.XTB.Helpers.Controls
 
                         if (a.Error != null)
                         {
-                            tool.ShowErrorDialog(a.Error, "Open Excel");
+                            if (onError?.Invoke(a.Error) != true)
+                            {
+                                tool.ShowErrorDialog(a.Error, "Open Excel");
+                            }
                         }
                         else
                         {
@@ -1781,20 +1786,27 @@ namespace Rappen.XTB.Helpers.Controls
 
         private static void ExportToExcelDirect(BackgroundWorker bw, string toolname, string fetch, string layout, ConnectionDetail conndet, ExcelGridData gridData, int? columnMaxWidth, bool autoFitRows)
         {
+            if (gridData.Rows.Count + 1 > ExcelBlocks.MaxSheetRows) // +1 for header
+            {
+                throw new ExcelRowLimitException(gridData.Rows.Count);
+            }
+
             bw?.ReportProgress(10, "Starting Excel...");
 
-            Exception excelEx = null;
+            ExceptionDispatchInfo excelEx = null;
             var sta = new Thread(() =>
             {
+                dynamic app = null;
+                dynamic wb = null;
                 try
                 {
-                    dynamic app = CreateExcelApplication();
+                    app = CreateExcelApplication();
                     TryExcel(() => app.Visible = false);
 
                     using (new ExcelOptimization(app))
                     {
                         bw?.ReportProgress(15, "Creating Result sheet...");
-                        dynamic wb = app.Workbooks.Add();
+                        wb = app.Workbooks.Add();
                         dynamic resultSheet = wb.Worksheets[1];
                         resultSheet.Name = $"{toolname} - Result";
 
@@ -1816,7 +1828,15 @@ namespace Rappen.XTB.Helpers.Controls
                 }
                 catch (Exception ex)
                 {
-                    excelEx = ex;
+                    excelEx = ExceptionDispatchInfo.Capture(ex);
+
+                    // Excel is still hidden, so the user has no way to close it
+                    if (app != null)
+                    {
+                        TryExcel(() => app.DisplayAlerts = false);
+                        TryExcel(() => wb?.Close(false));
+                        TryExcel(() => app.Quit());
+                    }
                 }
             });
 
@@ -1824,32 +1844,44 @@ namespace Rappen.XTB.Helpers.Controls
             sta.Start();
             sta.Join();
 
-            if (excelEx != null)
-            {
-                throw excelEx;
-            }
+            excelEx?.Throw();
         }
 
         private static void WriteGridToSheet(dynamic sheet, ExcelGridData gridData, BackgroundWorker bw)
         {
-            var rowCount = gridData.Rows.Count + 1; // +1 for header
+            var rowCount = gridData.Rows.Count;
             var colCount = gridData.Headers.Count;
 
-            // Build 2D array for bulk write
-            var data = new object[rowCount, colCount];
-
-            // Headers
+            var headers = new object[1, colCount];
             for (var c = 0; c < colCount; c++)
             {
-                data[0, c] = gridData.Headers[c];
+                headers[0, c] = gridData.Headers[c];
             }
+            WriteRange(sheet, 1, headers);
 
-            bw?.ReportProgress(25, "Preparing data...");
-
-            // Data rows - use HYPERLINK formulas for cells with URLs
-            for (var r = 0; r < gridData.Rows.Count; r++)
+            // Excel runs out of memory if too much data is sent in one call, so write a block of rows at a time
+            ExcelBlocks.Write(rowCount, colCount, (first, count) =>
             {
-                var row = gridData.Rows[r];
+                bw?.ReportProgress(20 + (int)(30L * first / rowCount), $"Writing to Excel...\nRows {first + 1}-{first + count} of {rowCount}");
+                WriteRange(sheet, first + 2, GetExcelValues(gridData, first, count)); // Excel rows start at 1, and header is the first
+            });
+        }
+
+        private static void WriteRange(dynamic sheet, int firstRow, object[,] values)
+        {
+            var startCell = sheet.Cells[firstRow, 1];
+            var endCell = sheet.Cells[firstRow + values.GetLength(0) - 1, values.GetLength(1)];
+            sheet.Range[startCell, endCell].Value = values;
+        }
+
+        private static object[,] GetExcelValues(ExcelGridData gridData, int first, int count)
+        {
+            var data = new object[count, gridData.Headers.Count];
+
+            // Use HYPERLINK formulas for cells with URLs
+            for (var r = 0; r < count; r++)
+            {
+                var row = gridData.Rows[first + r];
                 for (var c = 0; c < row.Count; c++)
                 {
                     var cell = row[c];
@@ -1858,22 +1890,16 @@ namespace Rappen.XTB.Helpers.Controls
                         // Use HYPERLINK formula - escape quotes in display text and URL
                         var escapedUrl = cell.Url.Replace("\"", "\"\"");
                         var escapedValue = (cell.Value ?? string.Empty).Replace("\"", "\"\"");
-                        data[r + 1, c] = $"=HYPERLINK(\"{escapedUrl}\",\"{escapedValue}\")";
+                        data[r, c] = $"=HYPERLINK(\"{escapedUrl}\",\"{escapedValue}\")";
                     }
                     else
                     {
-                        data[r + 1, c] = cell.Value;
+                        data[r, c] = cell.Value;
                     }
                 }
             }
 
-            bw?.ReportProgress(35, "Writing to Excel...");
-
-            // Single bulk write - includes both data and hyperlink formulas
-            var startCell = sheet.Cells[1, 1];
-            var endCell = sheet.Cells[rowCount, colCount];
-            var range = sheet.Range[startCell, endCell];
-            range.Value = data;
+            return data;
         }
 
         private static void FormatResultSheet(dynamic sheet, bool hasLinkColumn, int? columnMaxWidth, bool autoFitRows)
@@ -2031,6 +2057,49 @@ namespace Rappen.XTB.Helpers.Controls
         }
 
         #endregion Excel Export
+    }
+
+    /// <summary>
+    /// Splits rows into blocks that are small enough to send to Excel in one call.
+    /// </summary>
+    public static class ExcelBlocks
+    {
+        public const int MaxSheetRows = 1048576;
+        public const int CellsPerBlock = 50000;
+
+        /// <summary>
+        /// Calls <paramref name="write"/> with the first row (zero based) and the number of rows for each block.
+        /// When running out of memory the same rows are tried again in smaller blocks, until a single row fails.
+        /// </summary>
+        public static void Write(int rowCount, int colCount, Action<int, int> write)
+        {
+            var blockSize = Math.Max(1, CellsPerBlock / Math.Max(1, colCount));
+            var first = 0;
+            while (first < rowCount)
+            {
+                var count = Math.Min(blockSize, rowCount - first);
+                try
+                {
+                    write(first, count);
+                    first += count;
+                }
+                catch (OutOfMemoryException) when (count > 1)
+                {
+                    blockSize = count / 2;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Thrown when there are more rows than an Excel sheet can hold.
+    /// </summary>
+    public class ExcelRowLimitException : Exception
+    {
+        public ExcelRowLimitException(int rowCount)
+            : base($"The result has {rowCount:N0} rows, but an Excel sheet can only hold {ExcelBlocks.MaxSheetRows - 1:N0} rows and a header.")
+        {
+        }
     }
 
     public class Filtering
